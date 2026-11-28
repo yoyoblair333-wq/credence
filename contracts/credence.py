@@ -84,7 +84,7 @@ ERR = "[credence]"
 ERR_REJECTED = "[credence:rejected]"
 ERR_LLM = "[credence:underwriting]"
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 GRADES = ["DENY", "C", "B", "A", "AA", "AAA"]
 GRADE_RANK = {g: i for i, g in enumerate(GRADES)}
@@ -1271,6 +1271,31 @@ class Credence(gl.Contract):
             return (1, 0)
         return (0, 0)
 
+    def _settle_elapsed_defaults(self) -> int:
+        """Recognise every default whose deadline (due + grace) has already elapsed on
+        the consensus clock, BEFORE any operation that prices lender shares. Without
+        this, a lender could redeem at the pre-loss share index in the window between
+        the default deadline and the next service_book call, shifting the loss onto
+        the remaining lenders (steward finding). Idempotent; only lines that are past
+        grace and not yet written off are touched. Returns the number recognised."""
+        if int(self.active_lines) == 0:
+            return 0
+        now_epoch = _epoch(_now())
+        now = _now()
+        grace = int(self.grace_seconds)
+        hit = 0
+        for addr in self.roster:
+            b = self.borrowers[addr]
+            if int(b.due_at) == 0 or b.status == "defaulted":
+                continue
+            if now_epoch - int(b.due_at) <= grace:
+                continue
+            if self._debt_of(b) == 0:
+                continue
+            _ov, de = self._service_one(b, now_epoch, now)
+            hit += de
+        return hit
+
     @gl.public.write
     def service_book(self, max_items: int = MAX_SERVICE_BATCH, hops: int = -1) -> dict:
         self._not_paused()
@@ -1313,6 +1338,9 @@ class Credence(gl.Contract):
         if value <= 0:
             _fail(ERR, "funding must include native value")
         addr = gl.message.sender_address.as_hex
+        # New capital must enter at a share price that already reflects elapsed
+        # defaults, or it would silently absorb part of a pre-existing loss.
+        self._settle_elapsed_defaults()
         self._harvest(addr)
         new_shares = (value * ACC_SCALE) // int(self.share_index)
         if new_shares <= 0:
@@ -1331,6 +1359,10 @@ class Credence(gl.Contract):
         if not isinstance(amount, int) or amount <= 0:
             _fail(ERR, "amount must be a positive integer in base units")
         amt = int(amount)
+        # Redemptions are priced only AFTER every elapsed default is written off, so
+        # a lender cannot exit at the old share price between the default deadline
+        # and the next keeper sweep and shift the loss onto the remaining lenders.
+        self._settle_elapsed_defaults()
         if amt > self._funded_of(addr):
             _fail(ERR, "amount exceeds your contributed capital")
         if amt > int(self.cash):

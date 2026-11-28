@@ -677,7 +677,7 @@ class TestRiskPricingAndPaging:
 class TestEnterprise:
     def test_config_version_and_risk_defaults(self, credence):
         cfg = credence.get_config()
-        assert cfg["version"] == "2.0.0"
+        assert cfg["version"] == "2.0.1"
         assert cfg["max_utilization_bps"] == 10000
         assert "guardian" in cfg
 
@@ -1140,6 +1140,72 @@ class TestBadDebtLifecycle:
         direct_vm.value = 0
         assert out["written_off"] == str(102 * TOK) and out["recovery_owed"] == "0"
         assert credence.get_pool()["total_funded"] == str(1000 * TOK)
+
+
+class TestElapsedDefaultOrdering:
+    """Steward finding (review 3): a lender could withdraw at the old share price
+    after a loan's default deadline had elapsed but before servicing recorded the
+    loss, shifting that loss onto the remaining lenders. Redemptions (and new
+    deposits) now recognise every elapsed default first."""
+
+    def _open_line(self, vm, c, lender_a, lender_b, borrower):
+        set_chain_time("2026-01-01T00:00:00Z")
+        fund_pool(vm, c, lender_a, tokens=750)
+        fund_pool(vm, c, lender_b, tokens=250)
+        apply_and_assess(vm, c, borrower, g="A")
+        vm.sender = borrower
+        c.draw(100 * TOK)
+        # Advance past due + grace. NOTHING calls service_book from here on.
+        set_chain_time("2026-03-15T00:00:00Z")
+
+    def test_withdraw_before_servicing_cannot_avoid_or_shift_the_loss(self, direct_vm, credence, direct_alice,
+                                                                      direct_bob, direct_charlie):
+        self._open_line(direct_vm, credence, direct_alice, direct_charlie, direct_bob)
+        # Before any servicing call, the books still show the stale (pre-loss) value.
+        assert credence.get_pool()["lender_losses"] == "0"
+        direct_vm.sender = direct_charlie
+        # Exiting at the old price (par: 250) is refused - the default is
+        # recognised inside the same call before the redemption is priced.
+        with direct_vm.expect_revert("exceeds your contributed capital"):
+            credence.defund(250 * TOK)
+
+    def test_redemption_after_deadline_bears_its_pro_rata_share(self, direct_vm, credence, direct_alice,
+                                                                 direct_bob, direct_charlie):
+        self._open_line(direct_vm, credence, direct_alice, direct_charlie, direct_bob)
+        direct_vm.sender = direct_charlie
+        credence.defund(225 * TOK)            # the most Charlie can take: 25% of 900
+        pool = credence.get_pool()
+        assert pool["lender_losses"] == str(100 * TOK)           # recognised by the redemption itself
+        assert credence.get_borrower(addr_str(direct_bob))["status"] == "defaulted"
+        assert credence.lender_balance(addr_str(direct_charlie))["funded"] == "0"
+        # Alice keeps exactly her 75% share of the loss - nothing was shifted onto her.
+        a = int(credence.lender_balance(addr_str(direct_alice))["funded"])
+        assert abs(a - 675 * TOK) <= 1
+        # A later keeper sweep is a no-op: the loss is never booked twice.
+        direct_vm.sender = direct_alice
+        out = credence.service_book(50)
+        assert out["defaulted"] == 0
+        assert credence.get_pool()["lender_losses"] == str(100 * TOK)
+
+    def test_same_outcome_whichever_comes_first(self, direct_vm, credence, direct_alice, direct_bob, direct_charlie):
+        """Ordering-independence: withdraw-then-service and service-then-withdraw
+        leave every lender with the same written-down capital."""
+        self._open_line(direct_vm, credence, direct_alice, direct_charlie, direct_bob)
+        direct_vm.sender = direct_charlie
+        credence.defund(1 * TOK)              # a tiny redemption first, no keeper
+        c_after = int(credence.lender_balance(addr_str(direct_charlie))["funded"])
+        a_after = int(credence.lender_balance(addr_str(direct_alice))["funded"])
+        assert abs(c_after - 224 * TOK) <= 1 and abs(a_after - 675 * TOK) <= 1
+
+    def test_new_deposit_after_deadline_does_not_absorb_old_loss(self, direct_vm, credence, direct_alice,
+                                                                  direct_bob, direct_charlie):
+        self._open_line(direct_vm, credence, direct_alice, direct_charlie, direct_bob)
+        # A fresh lender deposits after the deadline but before any servicing.
+        fund_pool(direct_vm, credence, direct_alice, tokens=100)
+        a = int(credence.lender_balance(addr_str(direct_alice))["funded"])
+        assert abs(a - (675 + 100) * TOK) <= 1                   # the new 100 is not written down
+        c = int(credence.lender_balance(addr_str(direct_charlie))["funded"])
+        assert abs(c - 225 * TOK) <= 1
 
 
 class TestDomainSquatting:

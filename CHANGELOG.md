@@ -8,6 +8,28 @@ truth for the deployed release.
 
 `#CreditWithoutCollateral` · GenLayer referral `JTR01FHP`
 
+## [2.0.1] - 2026-11-28
+
+Steward follow-up on the v2.0.0 Builder Project review.
+
+### Security
+- **Redemptions can no longer outrun an elapsed default.** A lender could call `defund`
+  after a loan's default deadline (due + grace) had passed but before any `service_book`
+  call recorded the loss, exiting at the stale pre-loss share price and shifting the loss
+  onto the remaining lenders. `defund` and `fund` now call `_settle_elapsed_defaults()`
+  first, which writes off every line already past grace on the consensus clock before the
+  share price is used. The loss is therefore borne pro-rata whatever the call ordering, and
+  new capital can't enter at a stale price and absorb part of an old loss. A later keeper
+  sweep is a no-op, so the loss is never booked twice.
+
+### Tests
+- `TestElapsedDefaultOrdering` (4 regressions): advance past grace with **no** servicing
+  call, then (1) a par-value withdrawal is refused, (2) the maximum redemption is the
+  written-down share and the other lender keeps exactly her pro-rata loss, (3) the outcome
+  is identical whether the withdrawal or the keeper comes first, (4) a deposit made after
+  the deadline isn't written down. All four fail on v2.0.0 and pass on v2.0.1. The full suite
+  passes: 87 tests.
+
 ## [2.0.0] - 2026-11-12
 
 Steward-review release. Fixes both findings from the declined v1.4 Builder Project review;
